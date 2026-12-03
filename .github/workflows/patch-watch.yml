@@ -1,0 +1,542 @@
+# Daily real-data smoke test, keyed on the major patch that Data Dragon announces.
+#   detect  (ubuntu, daily, ~20 s): read Data Dragon's versions.json and take the
+#           newest major patch (16.23; hotfix builds such as 16.23.2 do not count).
+#           New skins = championFull.json diff against the previous major patch,
+#           plus the skins that the owner's league-skin-version catalog dates to
+#           this patch. Key = patch + code hash + champion list + skin IDs. Run the
+#           expensive job only for a key that has not passed yet.
+#   smoke   (windows, only for a new key): read the live manifests, download the
+#           champion WADs (baseline + new skins) with ManifestDownloader and only the
+#           read entries of the client game-data WADs (tools/ci/lcu_partial.py),
+#           check that the client is on that patch, run the
+#           pure-Python checks, then the real rebaser end to end: every skin of the
+#           baseline champions, and exactly the new skins plus their chromas.
+#   report  (ubuntu): remember passing keys and open, update or close one issue
+#           labelled "patch-watch".
+#
+# Riot data stays on the runner. Game files and generated mods (which contain Riot
+# data) live under RUNNER_TEMP and are deleted at the end. They are never committed,
+# cached or uploaded as artifacts. The only cache entries are tiny JSON markers.
+name: Patch watch
+
+on:
+  schedule:
+    # Daily, after league-skin-version's 12:34 New York sync (16:34/17:34 UTC).
+    - cron: "23 19 * * *"
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Champions always tested in full (Data Dragon IDs, space separated)
+        required: false
+        default: Annie Heimerdinger
+      extra_skins:
+        description: Extra full skin IDs to test, space separated
+        required: false
+        default: ""
+      force:
+        description: Run even if this key already passed
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: patch-watch
+  cancel-in-progress: false
+
+env:
+  # Annie: plain baseline with a pet (Tibbers). Heimerdinger: summoned turrets.
+  BASELINE: ${{ inputs.baseline || 'Annie Heimerdinger' }}
+  EXTRA_SKINS: ${{ inputs.extra_skins || '' }}
+  MAX_NEW_CHAMPIONS: "10" # 46 patches since 25.S1.01 had 2 to 9 champions with new skins
+  DDRAGON: https://ddragon.leagueoflegends.com
+  CATALOG_URL: https://raw.githubusercontent.com/syy674998887/league-skin-version/main/skin_versions.json
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+      blind: ${{ steps.decide.outputs.blind }}
+      version: ${{ steps.ddragon.outputs.version }}
+      patch: ${{ steps.ddragon.outputs.patch }}
+      build_key: ${{ steps.select.outputs.build_key }}
+      champions: ${{ steps.select.outputs.champions }}
+      baseline: ${{ steps.select.outputs.baseline }}
+      new_skins: ${{ steps.select.outputs.new_skins }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read Data Dragon's newest major patch
+        id: ddragon
+        # A failure here must not email every day; report opens one issue instead.
+        continue-on-error: true
+        run: |
+          curl -fsS --retry 5 --retry-all-errors --max-time 30 \
+            -o "$RUNNER_TEMP/versions.json" "$DDRAGON/api/versions.json"
+          python3 -I tools/ci/league_subset.py ddragon \
+            --versions "$RUNNER_TEMP/versions.json" >> "$GITHUB_OUTPUT"
+
+      - name: Select new skins and the champion WADs to test
+        id: select
+        if: steps.ddragon.outcome == 'success'
+        continue-on-error: true
+        env:
+          VERSION: ${{ steps.ddragon.outputs.version }}
+          PREVIOUS: ${{ steps.ddragon.outputs.previous_version }}
+          PATCH: ${{ steps.ddragon.outputs.patch }}
+          CODE_HASH: ${{ hashFiles('src/**', 'data/**', 'tools/ci/**', 'tools/wad_corpus_audit.py', 'pyproject.toml', 'uv.lock', 'setup.bat', '.github/workflows/patch-watch.yml') }}
+        run: |
+          for v in "$VERSION" "$PREVIOUS"; do
+            curl -fsS --retry 5 --retry-all-errors --max-time 60 -o "$RUNNER_TEMP/champions-$v.json" \
+              "$DDRAGON/cdn/$v/data/en_US/championFull.json"
+          done
+          # The catalog is optional: without it the Data Dragon diff still works.
+          catalog=()
+          if curl -fsS --retry 3 --retry-all-errors --max-time 30 \
+               -o "$RUNNER_TEMP/skin_versions.json" "$CATALOG_URL"; then
+            catalog=(--catalog "$RUNNER_TEMP/skin_versions.json")
+          else
+            echo "::warning title=skin catalog::could not download skin_versions.json"
+          fi
+          args=()
+          read -ra names <<< "$BASELINE"
+          for name in "${names[@]}"; do args+=(--baseline "$name"); done
+          read -ra ids <<< "$EXTRA_SKINS"
+          for id in "${ids[@]}"; do args+=(--extra-skin "$id"); done
+          python3 -I tools/ci/league_subset.py new-skins --patch "$PATCH" \
+            --new "$RUNNER_TEMP/champions-$VERSION.json" \
+            --old "$RUNNER_TEMP/champions-$PREVIOUS.json" \
+            "${catalog[@]}" "${args[@]}" --max-new-champions "$MAX_NEW_CHAMPIONS" \
+            --code-hash "$CODE_HASH" --summary "$GITHUB_STEP_SUMMARY" >> "$GITHUB_OUTPUT"
+
+      - name: Has this key passed already?
+        id: passed
+        if: steps.select.outcome == 'success'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .patch-watch-marker
+          key: patch-watch-pass-${{ steps.select.outputs.build_key }}
+          lookup-only: true
+
+      - name: Decide
+        id: decide
+        env:
+          DDRAGON_OK: ${{ steps.ddragon.outcome }}
+          SELECT_OK: ${{ steps.select.outcome }}
+          FORCE: ${{ inputs.force }}
+          PASSED: ${{ steps.passed.outputs.cache-hit }}
+          BUILD_KEY: ${{ steps.select.outputs.build_key }}
+          PATCH: ${{ steps.ddragon.outputs.patch }}
+          CHAMPIONS: ${{ steps.select.outputs.champions }}
+        run: |
+          if [ "$DDRAGON_OK" != success ] || [ "$SELECT_OK" != success ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"; echo "blind=true" >> "$GITHUB_OUTPUT"
+          elif [ -z "$CHAMPIONS" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"; echo "blind=false" >> "$GITHUB_OUTPUT"
+            echo "No baseline and no new skins: nothing to test." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$FORCE" = true ] || [ "$PASSED" != true ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"; echo "blind=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"; echo "blind=false" >> "$GITHUB_OUTPUT"
+            echo "Patch $PATCH already passed with key $BUILD_KEY." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  smoke:
+    needs: detect
+    if: needs.detect.outputs.run == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash # Git Bash on the Windows image
+    env:
+      # The CLI logs Chinese text with print(); on a redirected Windows stdout the
+      # default cp1252 encoding raises UnicodeEncodeError.
+      PYTHONUTF8: "1"
+      MSYS_NO_PATHCONV: "1"
+      PATCH: ${{ needs.detect.outputs.patch }}
+      CHAMPIONS: ${{ needs.detect.outputs.champions }}
+      BASELINE_CHAMPIONS: ${{ needs.detect.outputs.baseline }}
+      NEW_SKINS: ${{ needs.detect.outputs.new_skins }}
+      CLIENT_FILTER: '^Plugins/rcp-be-lol-game-data/[^/]+\.wad$'
+      MANIFEST_DOWNLOADER_URL: https://github.com/Morilli/ManifestDownloader/releases/download/v2.0_fix1/ManifestDownloader.exe
+      MANIFEST_DOWNLOADER_SHA256: 956754acb0e2ae09e5268af354ace2a7aeef917c6ecb8ed7fe211d0d224ca45d
+    outputs:
+      game_version: ${{ steps.gate.outputs.game_version }}
+      pending: ${{ steps.gate.outputs.pending }}
+      game_manifest_id: ${{ steps.live.outputs.game_manifest_id }}
+      client_manifest_id: ${{ steps.live.outputs.client_manifest_id }}
+      failed_checks: ${{ steps.verdict.outputs.failed_checks }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Scratch paths outside the workspace
+        run: |
+          [[ "$CHAMPIONS" =~ ^[A-Za-z0-9]+(\ [A-Za-z0-9]+)*$ ]] || { echo "::error::invalid champion list"; exit 1; }
+          work="$(cygpath -m "$RUNNER_TEMP")/patch-watch"
+          mkdir -p "$work/reports"
+          alternatives=${CHAMPIONS// /|}
+          {
+            echo "WORK=$work"
+            echo "LEAGUE_ROOT=$work/league"
+            echo "REPORTS=$work/reports"
+            echo "LEAGUE_SKIN_REBASER_INPUT_ROOT=$work/input"
+            echo "LEAGUE_SKIN_REBASER_OUTPUT_ROOT=$work/output"
+            echo "LEAGUE_SKIN_REBASER_CACHE_ROOT=$work/cache"
+            echo "GAME_FILTER=^(content-metadata\.json|DATA/FINAL/Champions/($alternatives)\.wad\.client)\$"
+          } >> "$GITHUB_ENV"
+
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          python-version: "3.13"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install locked dependencies
+        run: uv sync --locked
+
+      - name: Read the live patch manifests (EUW)
+        id: live
+        run: |
+          # -g: the sieve query string contains literal [ ].
+          curl -fsSg --retry 5 --retry-all-errors --max-time 30 -o "$WORK/sieve.json" \
+            'https://sieve.services.riotcdn.net/api/v1/products/lol/version-sets/EUW1?q[platform]=windows&q[published]=true'
+          curl -fsS --retry 5 --retry-all-errors --max-time 30 -o "$WORK/clientconfig.json" \
+            'https://clientconfig.rpg.riotgames.com/api/v1/config/public?namespace=keystone.products.league_of_legends.patchlines'
+          uv run python tools/ci/league_subset.py live \
+            --sieve "$WORK/sieve.json" --clientconfig "$WORK/clientconfig.json" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Fetch ritobin and cslol-tools (setup.bat, pinned SHA-256)
+        id: tools
+        shell: cmd
+        run: call setup.bat
+
+      - name: Fetch ManifestDownloader (pinned SHA-256)
+        id: downloader
+        run: |
+          curl -fsSL --retry 3 -o "$WORK/ManifestDownloader.exe" "$MANIFEST_DOWNLOADER_URL"
+          actual=$(sha256sum "$WORK/ManifestDownloader.exe" | cut -d' ' -f1)
+          [ "$actual" = "$MANIFEST_DOWNLOADER_SHA256" ] || { echo "::error::ManifestDownloader SHA-256 mismatch: $actual"; exit 1; }
+
+      - name: Is the live client on this patch yet?
+        id: gate
+        env:
+          GAME_MANIFEST_URL: ${{ steps.live.outputs.game_manifest_url }}
+        run: |
+          (cd "$WORK" && ./ManifestDownloader.exe "$GAME_MANIFEST_URL" -o league/Game \
+             -f '^content-metadata\.json$' --no-langs)
+          uv run python - <<'EOF'
+          import json, os, re
+          path = os.path.join(os.environ["LEAGUE_ROOT"], "Game", "content-metadata.json")
+          with open(path, encoding="utf-8") as handle:
+              version = json.load(handle)["version"]
+          match = re.fullmatch(r"(\d+)\.(\d+)\.[0-9A-Za-z.+_-]{0,60}", version)
+          if match is None:
+              raise SystemExit(f"unexpected client version: {version!r}")
+          live = f"{int(match.group(1))}.{int(match.group(2))}"
+          pending = live != os.environ["PATCH"]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"game_version={version}\npending={str(pending).lower()}\n")
+          if pending:
+              print(f"::notice title=Patch watch::live client {version} is not on Data Dragon "
+                    f"patch {os.environ['PATCH']} yet; the next daily run tries again")
+          else:
+              print("client version", version)
+          EOF
+
+      - name: List the manifests and plan the subset (names and sizes only)
+        id: plan
+        if: steps.gate.outputs.pending == 'false'
+        env:
+          GAME_MANIFEST_URL: ${{ steps.live.outputs.game_manifest_url }}
+          CLIENT_MANIFEST_URL: ${{ steps.live.outputs.client_manifest_url }}
+        run: |
+          (cd "$WORK" && ./ManifestDownloader.exe "$GAME_MANIFEST_URL" --print-manifest game-listing.json)
+          (cd "$WORK" && ./ManifestDownloader.exe "$CLIENT_MANIFEST_URL" --print-manifest client-listing.json)
+          expect=(--expect content-metadata.json)
+          for c in $CHAMPIONS; do expect+=(--expect "DATA/FINAL/Champions/$c.wad.client"); done
+          uv run python tools/ci/league_subset.py plan --listing "$WORK/game-listing.json" \
+            --filter "$GAME_FILTER" --no-langs "${expect[@]}"
+          uv run python tools/ci/league_subset.py plan --listing "$WORK/client-listing.json" \
+            --filter "$CLIENT_FILTER" --no-langs
+
+      - name: Download only those files into runner temp
+        id: download
+        if: steps.gate.outputs.pending == 'false'
+        env:
+          GAME_MANIFEST_URL: ${{ steps.live.outputs.game_manifest_url }}
+          CLIENT_MANIFEST_URL: ${{ steps.live.outputs.client_manifest_url }}
+        run: |
+          (cd "$WORK" && ./ManifestDownloader.exe "$GAME_MANIFEST_URL" -o league/Game -f "$GAME_FILTER" --no-langs -t 8)
+          # The client game-data WADs are about 6 GB, but the rebaser only reads a few
+          # JSON entries from them: fetch the TOCs and those entries, as sparse files.
+          uv run python tools/ci/lcu_partial.py --manifest-url "$CLIENT_MANIFEST_URL" \
+            --root "$LEAGUE_ROOT" --filter "$CLIENT_FILTER" --summary "$GITHUB_STEP_SUMMARY"
+          uv run python tools/ci/league_subset.py verify --listing "$WORK/game-listing.json" \
+            --filter "$GAME_FILTER" --no-langs --root "$LEAGUE_ROOT/Game"
+          uv run python tools/ci/league_subset.py verify --listing "$WORK/client-listing.json" \
+            --filter "$CLIENT_FILTER" --no-langs --root "$LEAGUE_ROOT"
+          du -sh "$LEAGUE_ROOT"                  # space used on disk (sparse files)
+          du -sh --apparent-size "$LEAGUE_ROOT"  # file sizes
+          printf '{"lol_path": "%s"}\n' "$LEAGUE_ROOT" > config.json # gitignored
+
+      - name: Refresh hashes.game from CommunityDragon (validated, mode auto)
+        if: steps.gate.outputs.pending == 'false'
+        run: |
+          uv run python - <<'EOF'
+          from rebaser.app import HASHES_GAME_PATH, HASH_UPDATE_STATE_PATH
+          from rebaser.hashes_game_update import ensure_latest_hashes_game
+          result = ensure_latest_hashes_game(HASHES_GAME_PATH, HASH_UPDATE_STATE_PATH, mode="auto")
+          print(result.action, result.path, result.size, result.row_count)
+          EOF
+
+      - name: "Check 1: WAD corpus audit (versions, compression, TOCs)"
+        id: corpus
+        if: steps.gate.outputs.pending == 'false'
+        continue-on-error: true
+        run: uv run python tools/wad_corpus_audit.py --league-root "$LEAGUE_ROOT" --output "$REPORTS/wad-corpus.json"
+
+      - name: "Check 2: Direct backend probe (pure Python, every skin BIN)"
+        id: probe
+        if: steps.gate.outputs.pending == 'false'
+        continue-on-error: true
+        run: |
+          args=(); for c in $CHAMPIONS; do args+=(--champion "$c"); done
+          uv run python tools/ci/direct_probe.py --league-root "$LEAGUE_ROOT" \
+            --hashes-game cslol-tools/hashes.game.txt "${args[@]}" --report "$REPORTS/direct-probe.json"
+
+      - name: "Check 3: champion-units audit (exit 1 = registry drift, warning only)"
+        id: units
+        if: steps.gate.outputs.pending == 'false'
+        continue-on-error: true
+        run: |
+          status=0
+          for c in $CHAMPIONS; do
+            set +e
+            uv run champion-units --check --champion "$c" --league-path "$LEAGUE_ROOT" --report "$REPORTS/units-$c.json"
+            code=$?
+            set -e
+            if [ "$code" -eq 1 ]; then
+              echo "::warning title=champion-units $c::data/champion-units.generated.json differs from the live client; run champion-units --write locally"
+            elif [ "$code" -ne 0 ]; then
+              echo "::error title=champion-units $c::blocking audit failure (exit $code)"
+              status=1
+            fi
+          done
+          exit "$status"
+
+      - name: New skins and their chromas, as the live client lists them
+        id: expand
+        if: steps.gate.outputs.pending == 'false'
+        continue-on-error: true
+        run: |
+          args=()
+          for id in $NEW_SKINS; do args+=(--skin "$id"); done
+          for c in $BASELINE_CHAMPIONS; do args+=(--skip-champion "$c"); done
+          uv run python tools/ci/expand_skins.py --league-root "$LEAGUE_ROOT" "${args[@]}" \
+            --plan "$WORK/new-skin-plan.txt" --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: "Check 4: rebaser end to end (baseline champions, then the new skins)"
+        id: e2e
+        if: steps.gate.outputs.pending == 'false'
+        continue-on-error: true
+        run: |
+          failed=()
+          for c in $BASELINE_CHAMPIONS; do
+            echo "::group::rebaser --champion $c (baseline)"
+            if ! uv run rebaser --champion "$c" --hash-update auto --format both \
+                 --metrics-json "$REPORTS/metrics-$c.json" < /dev/null; then
+              failed+=("$c")
+              echo "::error title=rebaser $c::baseline run failed; see the log group"
+            fi
+            echo "::endgroup::"
+          done
+          plan=()
+          if [ -f "$WORK/new-skin-plan.txt" ]; then mapfile -t plan < "$WORK/new-skin-plan.txt"; fi
+          for line in "${plan[@]}"; do
+            c=${line%% *}
+            ids=${line#* }
+            echo "::group::rebaser new skins $c: $ids"
+            # Interactive mode 2 takes comma-separated full skin IDs on stdin. With
+            # patches/rebaser-skin-flag.diff applied, pass --skin ID for each instead.
+            if ! uv run rebaser --hash-update auto --format both \
+                 --metrics-json "$REPORTS/metrics-new-$c.json" <<< $'2\n'"$ids"; then
+              failed+=("$c-new")
+              echo "::error title=rebaser $c new skins::run for $ids failed; see the log group"
+            fi
+            echo "::endgroup::"
+          done
+          echo "failed=${failed[*]}" >> "$GITHUB_OUTPUT"
+          [ "${#failed[@]}" -eq 0 ]
+
+      - name: Summary and verdict
+        id: verdict
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          GAME_VERSION: ${{ steps.gate.outputs.game_version }}
+          PENDING: ${{ steps.gate.outputs.pending }}
+          E2E_FAILED: ${{ steps.e2e.outputs.failed }}
+          OUTCOMES: >-
+            live-manifests=${{ steps.live.outcome }}
+            setup-tools=${{ steps.tools.outcome }}
+            manifest-downloader=${{ steps.downloader.outcome }}
+            client-version=${{ steps.gate.outcome }}
+            manifest-plan=${{ steps.plan.outcome }}
+            download=${{ steps.download.outcome }}
+            corpus-audit=${{ steps.corpus.outcome }}
+            direct-probe=${{ steps.probe.outcome }}
+            champion-units=${{ steps.units.outcome }}
+            new-skin-plan=${{ steps.expand.outcome }}
+            rebaser-e2e=${{ steps.e2e.outcome }}
+        run: |
+          failed=()
+          for pair in $OUTCOMES; do
+            case "${pair#*=}" in success|skipped|"") ;; *) failed+=("${pair%%=*}") ;; esac
+          done
+          if [ -n "$E2E_FAILED" ]; then
+            failed=("${failed[@]/rebaser-e2e/rebaser-e2e:${E2E_FAILED// /,}}")
+          fi
+          if [ "$JOB_STATUS" != success ] && [ "${#failed[@]}" -eq 0 ]; then failed+=("setup"); fi
+          echo "failed_checks=${failed[*]}" >> "$GITHUB_OUTPUT"
+          FAILED="${failed[*]}" uv run --no-sync python - <<'EOF' || true
+          import json, os
+          from collections import Counter
+          from pathlib import Path
+          env = os.environ
+          reports = Path(env.get("REPORTS", "."))
+          lines = ["## Patch watch", "",
+                   f"- Data Dragon patch: {env.get('PATCH')}",
+                   f"- Client version: {env.get('GAME_VERSION') or 'unknown'}"
+                   + (" (not on that patch yet, nothing tested)" if env.get("PENDING") == "true" else ""),
+                   f"- Baseline: {env.get('BASELINE_CHAMPIONS') or 'none'}",
+                   f"- New skins from detect: "
+                   f"{len(env.get('NEW_SKINS', '').split()) or 'none'} IDs (skins and chromas, table above)",
+                   f"- Failed checks: {env.get('FAILED') or 'none'}"]
+          corpus = reports / "wad-corpus.json"
+          if corpus.is_file():
+              t = json.loads(corpus.read_text(encoding="utf-8"))["totals"]
+              lines.append(f"- WAD corpus: {t['wadFiles']} files, versions {t['versions']}, "
+                           f"compression {t['compressionTypes']}, subchunked {t['subchunkedEntries']}")
+          probe = reports / "direct-probe.json"
+          if probe.is_file():
+              items = json.loads(probe.read_text(encoding="utf-8"))
+              bad = [item for item in items if item["problems"]]
+              lines.append(f"- Direct probe: {len(items) - len(bad)} of {len(items)} champions ok, "
+                           "PROP versions " + ", ".join(sorted({str(v) for item in items for v in item.get("propVersions") or {}})))
+              for item in bad:
+                  lines.append(f"- Direct probe {item['champion']}: {len(item['problems'])} problems, "
+                               f"{item.get('skinBins')} skin BINs, PROP {item.get('propVersions')}, "
+                               f"compression {item.get('skinBinCompression')}")
+          out = Path(env.get("LEAGUE_SKIN_REBASER_OUTPUT_ROOT", "missing"))
+          if out.is_dir():
+              counts = Counter(p.relative_to(out).parts[0] for p in out.rglob("*")
+                               if p.suffix in (".zip", ".fantome"))
+              if counts:
+                  lines.append(f"- Archives: {sum(counts.values())} ("
+                               + ", ".join(f"{k} {n}" for k, n in sorted(counts.items())) + ")")
+          with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
+              handle.write("\n".join(lines) + "\n")
+          EOF
+          if [ "${#failed[@]}" -gt 0 ]; then echo "::error::failed checks: ${failed[*]}"; exit 1; fi
+
+      - name: Delete game files and generated mods
+        if: always()
+        run: |
+          if [ -n "${WORK:-}" ]; then rm -rf "$WORK"; fi
+          rm -f config.json
+
+  report:
+    needs: [detect, smoke]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      DETECT_RESULT: ${{ needs.detect.result }}
+      BLIND: ${{ needs.detect.outputs.blind }}
+      RAN_SMOKE: ${{ needs.detect.outputs.run }}
+      SMOKE_RESULT: ${{ needs.smoke.result }}
+      PENDING: ${{ needs.smoke.outputs.pending }}
+      BUILD_KEY: ${{ needs.detect.outputs.build_key }}
+      PATCH: ${{ needs.detect.outputs.patch }}
+      DDRAGON_VERSION: ${{ needs.detect.outputs.version }}
+      CHAMPIONS: ${{ needs.detect.outputs.champions }}
+      NEW_SKINS: ${{ needs.detect.outputs.new_skins }}
+      GAME_ID: ${{ needs.smoke.outputs.game_manifest_id }}
+      CLIENT_ID: ${{ needs.smoke.outputs.client_manifest_id }}
+      GAME_VERSION: ${{ needs.smoke.outputs.game_version }}
+      FAILED_CHECKS: ${{ needs.smoke.outputs.failed_checks }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Classify this run
+        id: state
+        run: |
+          if [ "$DETECT_RESULT" != success ] || [ "$BLIND" = true ]; then state=blind
+          elif [ "$RAN_SMOKE" != true ]; then state=skip
+          elif [ "$SMOKE_RESULT" = success ] && [ "$PENDING" = true ]; then state=pending
+          elif [ "$SMOKE_RESULT" = success ]; then state=pass
+          else state=fail; fi
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+          printf '{"buildKey":"%s","patch":"%s","champions":"%s","newSkins":"%s","clientVersion":"%s","state":"%s","run":"%s"}\n' \
+            "$BUILD_KEY" "$PATCH" "$CHAMPIONS" "$NEW_SKINS" "$GAME_VERSION" "$state" "$RUN_URL" > .patch-watch-marker
+
+      - name: Remember the passing key
+        if: steps.state.outputs.state == 'pass'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .patch-watch-marker
+          key: patch-watch-pass-${{ env.BUILD_KEY }}
+
+      - name: Open, update or close the tracking issue
+        env:
+          STATE: ${{ steps.state.outputs.state }}
+        run: |
+          gh label create patch-watch --color B60205 \
+            --description "Automated real-data smoke test (patch-watch workflow)" --force > /dev/null
+          number=$(gh issue list --label patch-watch --state open --limit 1 --json number --jq '.[0].number // empty')
+          case "$STATE" in
+            skip|pending)
+              if [ -n "$number" ]; then
+                title=$(gh issue view "$number" --json title --jq .title)
+                if [[ "$title" == "Patch watch cannot read"* ]]; then
+                  gh issue close "$number" --comment "Data Dragon is readable again: $RUN_URL"
+                fi
+              fi ;;
+            pass)
+              if [ -n "$number" ]; then
+                gh issue close "$number" --comment "The real-data smoke test passes on patch $PATCH (client $GAME_VERSION): $RUN_URL"
+              fi ;;
+            blind|fail)
+              if [ "$STATE" = blind ]; then
+                title="Patch watch cannot read Data Dragon"
+                detail="The detect job could not read or parse Data Dragon's versions.json or championFull.json (down, or changed shape; or a manual input was invalid), so new patches are not being tested."
+                tag="patch-watch-blind"
+              else
+                title="Patch watch: real-data smoke test fails on patch $PATCH"
+                detail="Failed checks: ${FAILED_CHECKS:-see the run}."
+                tag="patch-watch-fail-$BUILD_KEY"
+              fi
+              body=$(printf '%s\n\n- Run: %s\n- Data Dragon: %s\n- Client: %s (game manifest %s, client manifest %s)\n- Champions: %s\n- New skins: %s\n\n<!-- %s -->' \
+                "$detail" "$RUN_URL" "${DDRAGON_VERSION:-unknown}" "${GAME_VERSION:-unknown}" \
+                "${GAME_ID:-unknown}" "${CLIENT_ID:-unknown}" "${CHAMPIONS:-unknown}" "${NEW_SKINS:-none}" "$tag")
+              if [ -z "$number" ]; then
+                gh issue create --title "$title" --label patch-watch --body "$body"
+              else
+                history=$(gh issue view "$number" --json body,comments --jq '[.body, .comments[].body] | join("\n")')
+                if ! grep -qF -- "<!-- $tag -->" <<< "$history"; then
+                  gh issue comment "$number" --body "$body"
+                fi
+              fi ;;
+          esac

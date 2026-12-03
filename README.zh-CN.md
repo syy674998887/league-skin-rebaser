@@ -3,6 +3,7 @@
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 ![Windows 10 1803+](https://img.shields.io/badge/Windows-10%201803%2B-0078D6?logo=windows&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/syy674998887/league-skin-rebaser/ci.yml?branch=main&label=CI&logo=githubactions&logoColor=white)](https://github.com/syy674998887/league-skin-rebaser/actions/workflows/ci.yml)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -106,6 +107,7 @@ WAD/<Champion>.wad.client
 
 皮肤目录、首发补丁版本、采集脚本及相关测试由独立的 `league-skin-version` 项目维护。
 League Skin Rebaser 运行时使用本地客户端提供的身份与内容，不读取该项目的数据文件。
+只有 patch-watch CI 工作流会读取其 `skin_versions.json`，用来挑选要测试的新皮肤。
 
 ## 开发
 
@@ -115,6 +117,19 @@ uv run python -B -m unittest discover -s tests -q
 ```
 
 - [Benchmark 与 Golden 指南](benchmarks/README.zh-CN.md)
+
+### 持续集成
+
+- **CI：** 每次推送到 `main` 和每个 Pull Request 都会在 Ubuntu（Python 3.10 与 3.13）
+  和 Windows（Python 3.13）上运行单元测试。
+- **Patch watch：** 每天 UTC 19:23 检查 Data Dragon 是否发布了新的大版本；16.23.2 这类热修复不算。
+  遇到新版本时，Windows runner 只从 Riot CDN 下载测试所需的文件，并对基准英雄（Annie 和
+  Heimerdinger）及该版本的新皮肤完整运行 rebaser。已通过的版本不会重复测试。
+- **失败处理：** 运行失败时，会新建或更新一个带 `patch-watch` 标签的 issue；下次运行通过后自动关闭。
+- **手动运行：** 打开 Actions → Patch watch → Run workflow。勾选 `force` 可重新测试已通过的版本；
+  `baseline` 和 `extra_skins` 用于指定要测试的英雄和皮肤。
+
+游戏文件和生成的模组只保存在 runner 的临时目录，运行结束后删除；不会提交、缓存或上传。
 
 通过 [GitHub Issues](https://github.com/syy674998887/league-skin-rebaser/issues)
 提交问题时，请提供复现命令、错误信息、客户端版本和 WAD 模式；请勿上传 Riot 游戏资源。

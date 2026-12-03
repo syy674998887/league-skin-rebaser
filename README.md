@@ -3,6 +3,7 @@
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 ![Windows 10 1803+](https://img.shields.io/badge/Windows-10%201803%2B-0078D6?logo=windows&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/syy674998887/league-skin-rebaser/ci.yml?branch=main&label=CI&logo=githubactions&logoColor=white)](https://github.com/syy674998887/league-skin-rebaser/actions/workflows/ci.yml)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -122,6 +123,8 @@ files.
 The separate `league-skin-version` project maintains the skin catalog, release-patch
 metadata, collection scripts, and related tests. League Skin Rebaser uses identity and
 content from the local client at runtime and does not read that project's data files.
+Only the patch-watch CI workflow reads its `skin_versions.json`, to choose which new skins
+to test.
 
 ## Development
 
@@ -131,6 +134,24 @@ uv run python -B -m unittest discover -s tests -q
 ```
 
 - [Benchmark and Golden guide](benchmarks/README.md)
+
+### Continuous Integration
+
+- **CI:** Every push to `main` and every pull request runs the unit tests on Ubuntu
+  (Python 3.10 and 3.13) and Windows (Python 3.13).
+- **Patch watch:** Once a day at 19:23 UTC, the workflow checks Data Dragon for a new
+  major patch; hotfix builds such as 16.23.2 do not count. For a new patch, a Windows
+  runner downloads only the files the test needs from Riot's CDN and runs the rebaser
+  end to end on the baseline champions (Annie and Heimerdinger) and the patch's new
+  skins. A patch that already passed is not tested again.
+- **Failures:** A failed run opens or updates one issue labelled `patch-watch`. The next
+  passing run closes it.
+- **Manual run:** Open Actions → Patch watch → Run workflow. Select `force` to test a
+  patch that already passed; `baseline` and `extra_skins` change which champions and
+  skins are tested.
+
+Game files and generated mods stay in the runner's temporary directory and are deleted
+when the run ends. They are never committed, cached, or uploaded.
 
 Report problems through [GitHub Issues](https://github.com/syy674998887/league-skin-rebaser/issues)
 with the command, error, client version, and WAD mode. Do not attach Riot game assets.

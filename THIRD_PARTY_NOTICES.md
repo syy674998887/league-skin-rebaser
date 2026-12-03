@@ -7,6 +7,10 @@ It does not relicense third-party tools, data, game content, or trademarks.
   (MIT) and [CSLoL Manager tools](https://github.com/LeagueToolkit/cslol-manager)
   (GPL-3.0 and applicable upstream terms). These binaries are not committed to
   this repository and remain under their upstream licenses.
+- The patch-watch CI workflow downloads
+  [ManifestDownloader](https://github.com/Morilli/ManifestDownloader) on the
+  CI runner and checks its SHA-256. It is not committed to this repository and
+  remains under its upstream license.
 - `hashes.game.txt`, generated maintenance data, benchmark fixtures, and
   packaged metadata can contain path hashes, identifiers, display names, and
   release-version values derived from CommunityDragon, Riot game data, or Riot
